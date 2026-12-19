@@ -45,7 +45,7 @@ The existing name-screening CSV index (`src/ofac.ts`) is not used: it drops the 
 ## Data flow
 
 ```
-OFAC SLS (SDN.XML) ──hourly──> MCP: POST /internal/sanctions/refresh  (src/ofacSdnRefresh.ts)
+OFAC SLS (SDN.XML) ──hourly──> MCP: GET/POST /internal/sanctions/refresh  (src/ofacSdnRefresh.ts)
                                  download (allow-listed hosts, ≤200 MB, Content-Length checked, SHA-256)
                                  same SHA as active? ── yes ──> revalidated_at = now
                                  parse (src/ofacSdnDigitalCurrency.ts) + validate
@@ -61,9 +61,23 @@ OFAC SLS (SDN.XML) ──hourly──> MCP: POST /internal/sanctions/refresh  (s
            SANCTIONS_DATABASE_URL)
 ```
 
-Triggers: `.github/workflows/ofac-sdn-refresh.yml` here (hourly; fails and notifies on any non-success or
-if this API's `/health` stops reporting `ofac_sdn: current`) and a daily Vercel Cron on the MCP project
-as a backstop. Both call the same token-protected endpoint (`CRON_SECRET`).
+The MCP project runs the primary Vercel Cron at :23 UTC each hour. This repository's
+GitHub Actions workflow checks canonical API freshness at :41 UTC and only calls the
+same token-protected refresh endpoint if the snapshot is not current, the check is
+unavailable, or revalidation is at least two hours old. That threshold gives the backup
+time to recover before the six-hour screening cutoff. A refresh failure fails the workflow.
+A successful scheduled recovery also raises a failed check so it is visible to operators.
+Enable GitHub Actions failure notifications for the owners responsible for screening.
+Manual dispatch always refreshes and is the only workflow path for approval by digest.
+
+GitHub scheduled runs can be delayed or missed. Vercel Cron also uses best-effort
+delivery and does not retry a failed invocation. After changing the schedule, check
+that it is registered against the active MCP production deployment, then observe two
+successive Vercel Cron GETs with HTTP 200. Confirm `/health` reports
+`ofac_sdn: current` and a newly advancing `sanctions_data.revalidated_at` after each.
+Check that a scheduled GitHub run skips the refresh while freshness is below two hours.
+A missing workflow run cannot alert on itself. Use the production Schedules view to
+investigate missing deliveries, and treat an OFAC health 503 as a screening incident.
 
 ## Freshness
 
@@ -149,7 +163,8 @@ dashboards.
    and expect `200 {"outcome":"activated", ...}` with the expected `source_sha256` and `publish_date`.
 6. Merge and deploy this change (a new deploy is needed for the env var). Check `GET /health` shows
    `ofac_sdn: current` and `GET /screen/0x252a8bd2319d8a555b872990601221b3a2053bce` answers `402` (do not pay).
-7. Watch the first hourly workflow runs; any failure is an incident.
+7. Check the hourly Vercel Cron registration, two consecutive refreshes, and the
+   GitHub backup behavior described above.
 
 ## Rollback and emergency stop
 
